@@ -1,35 +1,22 @@
 #!/usr/bin/env python3
 """Reversible, prefix-local Sins II Steam/Proton multiplayer workaround."""
 import argparse
-import ctypes as C
-import ctypes.util
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
+from app_version import __version__
+import steam_launch
 
 APP = '1575940'
 KEY = 'game_client.debug.override_processor_architecture'
-DLLS = ('ucrtbase', 'concrt140', 'msvcp140', 'vcamp140', 'vccorlib140', 'vcomp140', 'vcruntime140')
-SECTION = r'Software\\Wine\\DllOverrides'
-URL = 'https://download.microsoft.com/download/9/3/F/93FCF1E7-E6A4-478B-96E7-D4B285925B00/vc_redist.{}.exe'
-# Exact Steam-distributed VC++ 2015 packages; reject changed downloads, never execute them.
-HASHES = {'x64': 'da66717784c192f1004e856bbcf7b3e13b7bf3ea45932c48e4c9b9a50ca80965',
-          'x86': '12a69af8623d70026690ba14139bf3793cc76c865759cad301b207c1793063ed'}
 BACKUP = '.sins2-mp-fix'
-
-
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
 
 
 def libraries(home=None):
@@ -64,14 +51,14 @@ def settings_path(prefix):
     paths = current or list(users.glob('*/AppData/Local/sins2/settings.json'))
     paths = sorted({p.resolve() for p in paths})
     if len(paths) != 1:
-        raise RuntimeError('Keine eindeutige Sins-II-settings.json gefunden. Spiel einmal starten und beenden. '
-                           'Bei mehreren Windows-Profilen bitte --settings DATEI verwenden.')
+        raise RuntimeError('Cannot identify a unique Sins II settings.json. Launch the game once, then exit. '
+                           'For multiple Windows profiles, select a settings file or use --settings FILE.')
     return paths[0]
 
 
 def validate_prefix(prefix):
     if not (prefix / 'user.reg').is_file() or not (prefix / 'drive_c/windows/system32').is_dir():
-        raise RuntimeError(f'Kein initialisierter Proton-Prefix: {prefix}')
+        raise RuntimeError(f'Not an initialized Proton prefix: {prefix}')
 
 
 def idle(prefix):
@@ -94,148 +81,12 @@ def idle(prefix):
         except (OSError, ValueError):
             continue
     if busy:
-        raise RuntimeError('Bitte Sins II und Steam vollständig beenden (Steam → Beenden), dann erneut starten. '
-                           'Noch aktiv: ' + ', '.join(sorted(set(busy))))
-
-
-def pe_check(data, arch):
-    if len(data) < 128 or data[:2] != b'MZ':
-        raise RuntimeError('Ungültige DLL (kein PE).')
-    offset = struct.unpack_from('<I', data, 60)[0]
-    if offset + 24 > len(data) or data[offset:offset+4] != b'PE\0\0':
-        raise RuntimeError('Ungültiger PE-Header.')
-    if struct.unpack_from('<H', data, offset+4)[0] != {'x64': 0x8664, 'x86': 0x14c}[arch]:
-        raise RuntimeError('DLL mit falscher Prozessorarchitektur.')
-    return b'Wine builtin DLL' in data[:128] or b'Wine placeholder DLL' in data[:128]
-
-
-def cabinet(data):
-    """Read CAB members in memory; no archive path can write to the filesystem."""
-    name = ctypes.util.find_library('archive')
-    if not name:
-        raise RuntimeError('libarchive fehlt. Bitte über die Softwareverwaltung libarchive installieren '
-                           '(Ubuntu/Debian: libarchive13 bzw. libarchive13t64), dann erneut starten.')
-    lib = C.CDLL(name)
-    signatures = {
-        'archive_read_new': (C.c_void_p, []),
-        'archive_read_support_format_cab': (C.c_int, [C.c_void_p]),
-        'archive_read_open_memory': (C.c_int, [C.c_void_p, C.c_void_p, C.c_size_t]),
-        'archive_read_next_header': (C.c_int, [C.c_void_p, C.POINTER(C.c_void_p)]),
-        'archive_entry_pathname': (C.c_char_p, [C.c_void_p]),
-        'archive_read_data': (C.c_ssize_t, [C.c_void_p, C.c_void_p, C.c_size_t]),
-        'archive_error_string': (C.c_char_p, [C.c_void_p]),
-        'archive_read_free': (C.c_int, [C.c_void_p]),
-    }
-    for fn, (restype, argtypes) in signatures.items():
-        getattr(lib, fn).restype = restype
-        getattr(lib, fn).argtypes = argtypes
-    ar = lib.archive_read_new()
-    source = C.create_string_buffer(data)
-    result = {}
-    total = 0
-    def check(code):
-        if code < 0:
-            raise RuntimeError('CAB-Fehler: ' + (lib.archive_error_string(ar) or b'?').decode(errors='replace'))
-    try:
-        check(lib.archive_read_support_format_cab(ar))
-        check(lib.archive_read_open_memory(ar, source, len(data)))
-        entry = C.c_void_p()
-        buf = C.create_string_buffer(65536)
-        while True:
-            code = lib.archive_read_next_header(ar, C.byref(entry))
-            if code == 1:
-                break
-            check(code)
-            member = lib.archive_entry_pathname(entry).decode('utf-8')
-            if '/' in member or '\\' in member or member in ('.', '..') or member in result:
-                raise RuntimeError('Unerwarteter CAB-Dateiname.')
-            chunks = []
-            while True:
-                count = lib.archive_read_data(ar, buf, len(buf))
-                check(count)
-                if not count:
-                    break
-                total += count
-                if total > 128 * 1024 * 1024:
-                    raise RuntimeError('CAB ist unerwartet groß.')
-                chunks.append(buf.raw[:count])
-            result[member] = b''.join(chunks)
-        return result
-    finally:
-        lib.archive_read_free(ar)
-
-
-def extract(data, arch):
-    if digest(data) != HASHES[arch]:
-        raise RuntimeError(f'SHA-256 stimmt für {arch} nicht. Paket wird nicht verwendet.')
-    start = 0
-    while True:
-        offset = data.find(b'MSCF\0\0\0\0', start)
-        if offset < 0:
-            break
-        start = offset + 8
-        if offset + 36 > len(data):
-            continue
-        size = struct.unpack_from('<I', data, offset + 8)[0]
-        if size < 36 or offset + size > len(data):
-            continue
-        members = cabinet(data[offset:offset+size])
-        if 'a10' in members:
-            payload = cabinet(members['a10'])
-            result = {}
-            for dll in DLLS:
-                value = payload[dll + '.dll']
-                if pe_check(value, arch):
-                    raise RuntimeError('Microsoft-Paket enthält eine Wine-DLL.')
-                result[dll] = value
-            return result
-    raise RuntimeError('Erwartete Laufzeitbibliotheken fehlen im Microsoft-Paket.')
-
-
-def payload(arch, libs, offline=None):
-    candidates = []
-    if offline:
-        candidates.append(Path(offline) / f'vc_redist.{arch}.exe')
-    for lib in libs:
-        candidates.extend((lib / 'steamapps/common/Steamworks Shared/_CommonRedist/vcredist/2015').glob(f'*redist.{arch}.exe'))
-    for candidate in candidates:
-        if candidate.is_file():
-            data = candidate.read_bytes()
-            if digest(data) == HASHES[arch]:
-                print(f'Microsoft-Paket lokal: {candidate}', flush=True)
-                return extract(data, arch)
-    if offline:
-        raise RuntimeError(f'Kein passendes geprüftes {arch}-Paket in {offline}.')
-    print(f'Lade Microsoft-Laufzeitpaket ({arch}) …', flush=True)
-    request = urllib.request.Request(URL.format(arch), headers={'User-Agent': 'Sins2-Linux-MP-Fix/1.0'})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        if not response.url.startswith('https://'):
-            raise RuntimeError('Unsichere Download-Weiterleitung.')
-        data = response.read(32 * 1024 * 1024 + 1)
-    return extract(data, arch)
-
-
-def reg_values(text):
-    match = re.search(r'^\[' + re.escape(SECTION) + r'\][^\n]*\n(.*?)(?=^\[|\Z)', text, re.M | re.S)
-    return dict(re.findall(r'^"([^"\n]+)"=(.*)$', match.group(1), re.M)) if match else {}
-
-
-def reg_edit(text, values):
-    pattern = r'^\[' + re.escape(SECTION) + r'\][^\n]*\n(.*?)(?=^\[|\Z)'
-    match = re.search(pattern, text, re.M | re.S)
-    block = match.group(0) if match else '[' + SECTION + ']\n'
-    block = re.sub(r'^#time=.*\n', '', block, flags=re.M)
-    for key, value in values.items():
-        block = re.sub(r'^"' + re.escape(key) + r'"=.*\n?', '', block, flags=re.M)
-        if value is not None:
-            block = block.rstrip('\n') + f'\n"{key}"={value}\n\n'
-    if match:
-        return text[:match.start()] + block + text[match.end():]
-    return text.rstrip('\n') + '\n\n' + block
+        raise RuntimeError('Fully exit Sins II and Steam (Steam → Exit), then try again. '
+                           'Still running: ' + ', '.join(sorted(set(busy))))
 
 
 def atomic(path, data, mode=None):
-    """Replace directory entry, never write through a Wine/Proton DLL symlink."""
+    """Replace a file atomically without writing through a symlink."""
     path = Path(path)
     fd, temp = tempfile.mkstemp(prefix='.sins2-fix-', dir=path.parent)
     try:
@@ -250,262 +101,251 @@ def atomic(path, data, mode=None):
             os.unlink(temp)
 
 
-def snapshot(path, folder, index):
-    if path.is_symlink():
-        return {'type': 'link', 'target': os.readlink(path)}
-    if path.exists():
-        name = f'{index}.bin'
-        shutil.copy2(path, folder / name)
-        return {'type': 'file', 'file': name, 'sha256': digest(path.read_bytes()), 'mode': path.stat().st_mode & 0o777}
-    return {'type': 'absent'}
-
-
-def put_back(path, item, folder):
-    if item['type'] == 'file':
-        value = (folder / item['file']).read_bytes()
-        if digest(value) != item['sha256']:
-            raise RuntimeError('Sicherungsdatei beschädigt: ' + str(folder))
-        atomic(path, value, item['mode'])
-    elif item['type'] == 'link':
-        temp = path.with_name('.sins2-link-' + str(os.getpid()))
-        try:
-            temp.symlink_to(item['target'])
-            os.replace(temp, path)
-        finally:
-            temp.unlink(missing_ok=True)
-    else:
-        path.unlink(missing_ok=True)
+def setting_without_patch(settings, manifest):
+    data = json.loads(settings.read_text(encoding='utf-8-sig'))
+    if not isinstance(data, dict):
+        raise RuntimeError('settings.json is not a JSON object.')
+    if data.get(KEY) == 'AMD64':
+        if manifest['had_setting']:
+            data[KEY] = manifest['old_setting']
+        else:
+            data.pop(KEY, None)
+    return data
 
 
 def status(prefix, settings):
     data = json.loads(settings.read_text(encoding='utf-8-sig'))
-    lines = [f'Proton-Prefix: {prefix}', f'Einstellungen: {settings}',
-             f'Architektur-Override: {data.get(KEY, "nicht gesetzt")}', '']
-    values = reg_values((prefix / 'user.reg').read_text())
-    good = data.get(KEY) == 'AMD64'
-    for sub, arch in [('system32', 'x64'), ('syswow64', 'x86')]:
-        for dll in DLLS:
-            path = prefix / 'drive_c/windows' / sub / (dll + '.dll')
-            native = path.exists() and not pe_check(path.read_bytes(), arch)
-            override = values.get(dll, 'Standard')
-            good &= native and override in ('"native"', '"native,builtin"')
-            lines.append(f'{arch} {dll}: {"native PE" if native else "Wine/fehlt"}; Override: {override}')
-    lines += ['', 'Dateiprüfung: ' + ('OK' if good else 'Fix fehlt oder ist unvollständig'),
-              'Diese Prüfung bestätigt keine laufende Multiplayer-Partie.']
-    return '\n'.join(lines)
+    if not isinstance(data, dict):
+        raise RuntimeError('settings.json is not a JSON object.')
+    result = ('Settings check: OK' if data.get(KEY) == 'AMD64'
+              else 'Settings check: AMD64 override missing')
+    return f'Proton prefix: {prefix}\nSettings: {settings}\nArchitecture override: {data.get(KEY, "not set")}\n{result}\nThis check does not verify a live multiplayer session.'
 
 
-def install(prefix, settings, libs, offline=None):
+def install(prefix, settings, launch_plans=None, skip_launcher=True):
+    """Install or repair only the architecture setting and Steam launch hook."""
+    launch_plans = launch_plans or []
     state = prefix / BACKUP
     manifest_path = state / 'manifest.json'
-    if manifest_path.exists():
-        manifest = json.loads(manifest_path.read_text())
-        if manifest['status'] != 'installed':
-            raise RuntimeError('Unterbrochene Installation vorhanden. Zuerst „Rückgängig“ ausführen.')
-        # Do not silently overwrite a new Proton version with an obsolete backup.
-        for record in manifest['files']:
-            path = prefix / record['path']
-            if not path.is_file() or digest(path.read_bytes()) != record['installed']:
-                raise RuntimeError('Dateien seit Installation verändert (z. B. Proton-Update). '
-                                   'Zuerst „Rückgängig“ ausführen, anschließend erneut installieren.')
-        print('Fix bereits installiert.\n' + status(prefix, settings))
-        return 'Fix ist bereits installiert. Über „Prüfen“ lässt sich der Zustand anzeigen.'
-    if state.exists():
-        raise RuntimeError(f'Unvollständige Sicherung ohne Manifest: {state}. Bitte zur Diagnose aufbewahren.')
     original_settings = settings.read_bytes()
-    conf = json.loads(original_settings.decode('utf-8-sig'))
-    if not isinstance(conf, dict):
-        raise RuntimeError('settings.json ist kein JSON-Objekt.')
-    reg = prefix / 'user.reg'
-    original_reg = reg.read_bytes()
-    if not original_reg.startswith(b'WINE REGISTRY Version 2'):
-        raise RuntimeError('Unbekanntes Wine-Registry-Format.')
-    replacements = []
-    for sub, arch in [('system32', 'x64'), ('syswow64', 'x86')]:
-        needed = []
-        for dll in DLLS:
-            path = prefix / 'drive_c/windows' / sub / (dll + '.dll')
-            if not path.parent.is_dir():
-                raise RuntimeError('64-Bit-Proton-Prefix mit system32 und syswow64 erforderlich.')
-            if not path.exists() or pe_check(path.read_bytes(), arch):
-                needed.append((path, dll))
-        if needed:
-            dll_data = payload(arch, libs, offline)
-            replacements.extend((path, dll_data[dll]) for path, dll in needed)
-    idle(prefix)  # Downloads may have taken time.
-    if settings.read_bytes() != original_settings or reg.read_bytes() != original_reg:
-        raise RuntimeError('Einstellungen wurden während der Vorbereitung verändert. Bitte erneut versuchen.')
-    state.mkdir(mode=0o700)
-    records = []
-    manifest = {'status': 'preparing', 'settings': str(settings.relative_to(prefix)),
-                'old_setting': conf.get(KEY), 'had_setting': KEY in conf,
-                'old_overrides': {dll: reg_values(original_reg.decode()).get(dll) for dll in DLLS},
-                'files': records}
-    for index, (path, value) in enumerate(replacements):
-        records.append({'path': str(path.relative_to(prefix)), 'before': snapshot(path, state, index),
-                        'installed': digest(value)})
-    # Full snapshots support crash recovery, while uninstall merges just our setting/overrides.
-    atomic(state / 'settings.before', original_settings)
-    atomic(state / 'user.reg.before', original_reg)
-    atomic(manifest_path, json.dumps(manifest, indent=2).encode())
-    changed = []
+    data = json.loads(original_settings.decode('utf-8-sig'))
+    if not isinstance(data, dict):
+        raise RuntimeError('settings.json is not a JSON object.')
+    if manifest_path.exists():
+        original_manifest = manifest_path.read_bytes()
+        manifest = json.loads(original_manifest)
+        if manifest.get('status') != 'installed':
+            raise RuntimeError('An interrupted installation exists. Restore its backup first.')
+        if manifest.get('schema') != 2:
+            raise RuntimeError('This backup belongs to an incompatible development version.')
+        if manifest['settings'] != str(settings.relative_to(prefix)):
+            raise RuntimeError('The selected settings file differs from the original patch. Restore the backup first.')
+        new = False
+    elif state.exists():
+        raise RuntimeError('An incomplete backup exists: ' + str(state))
+    else:
+        state.mkdir(mode=0o700)
+        manifest = {'schema': 2, 'status': 'installed', 'settings': str(settings.relative_to(prefix)),
+                    'old_setting': data.get(KEY), 'had_setting': KEY in data,
+                    'steam_launch': [], 'skip_launcher': skip_launcher}
+        new = True
+    changed_launch = []
     try:
-        for record, (path, value) in zip(records, replacements):
-            atomic(path, value)
-            changed.append(record)
-        conf[KEY] = 'AMD64'
-        atomic(settings, (json.dumps(conf, ensure_ascii=False, indent=4) + '\n').encode())
-        atomic(reg, reg_edit(original_reg.decode(), {dll: '"native,builtin"' for dll in DLLS}).encode())
-        manifest['status'] = 'installed'
-        atomic(manifest_path, json.dumps(manifest, indent=2).encode())
+        if data.get(KEY) != 'AMD64':
+            data[KEY] = 'AMD64'
+            atomic(settings, (json.dumps(data, ensure_ascii=False, indent=4) + '\n').encode())
+        manifest['steam_launch'] = steam_launch.merge_records(manifest.get('steam_launch', []), launch_plans)
+        manifest['skip_launcher'] = skip_launcher
+        if new or launch_plans or (manifest_path.exists() and manifest != json.loads(original_manifest)):
+            atomic(manifest_path, json.dumps(manifest, indent=2).encode())
+        steam_launch.apply(launch_plans, atomic, changed_launch)
     except BaseException:
-        for record in reversed(changed):
-            put_back(prefix / record['path'], record['before'], state)
+        steam_launch.rollback(changed_launch, atomic)
         atomic(settings, original_settings)
-        atomic(reg, original_reg)
-        shutil.rmtree(state)
+        if new:
+            shutil.rmtree(state)
+        else:
+            atomic(manifest_path, original_manifest)
         raise
-    return (f'Fix installiert: {len(records)} Wine-DLLs ersetzt, vorhandene native DLLs erhalten.\n'
-            f'Architektur: AMD64. Sicherung: {state}\n\n'
-            'Steam normal starten. Alle Spieler benötigen dieselbe Spielversion und dieselben Mods.\n'
-            'Bitte eine neue Partie mit Windows-Freunden testen; Desync-Freiheit ist nicht garantiert.')
+    return 'JSON architecture override installed/repaired. Steam launch hook configured. Original backup retained.'
 
 
 def restore(prefix):
     state = prefix / BACKUP
     manifest_path = state / 'manifest.json'
     if not manifest_path.exists():
-        raise RuntimeError('Keine Sicherung dieses Fixes gefunden.')
+        raise RuntimeError('No backup from this patcher was found.')
     manifest = json.loads(manifest_path.read_text())
+    if manifest.get('schema') != 2:
+        raise RuntimeError('This backup belongs to an incompatible development version.')
     settings = prefix / manifest['settings']
-    conf = json.loads(settings.read_text(encoding='utf-8-sig'))
-    if conf.get(KEY) == 'AMD64':
-        if manifest['had_setting']:
-            conf[KEY] = manifest['old_setting']
-        else:
-            conf.pop(KEY, None)
-    reg = prefix / 'user.reg'
-    text = reg.read_text()
-    current = reg_values(text)
-    values = {dll: old for dll, old in manifest['old_overrides'].items()
-              if current.get(dll) == '"native,builtin"'}
-    # Validate all backups before starting restoration.
-    for record in manifest['files']:
-        item = record['before']
-        if item['type'] == 'file' and digest((state / item['file']).read_bytes()) != item['sha256']:
-            raise RuntimeError('Beschädigte Sicherung. Keine Änderungen durchgeführt.')
-    preserved = []
-    for record in manifest['files']:
-        path = prefix / record['path']
-        # Preserve subsequent updates; never restore an old DLL over a new Proton installation.
-        if path.is_file() and digest(path.read_bytes()) == record['installed']:
-            put_back(path, record['before'], state)
-        else:
-            preserved.append(path.name)
-    atomic(settings, (json.dumps(conf, ensure_ascii=False, indent=4) + '\n').encode())
-    atomic(reg, reg_edit(text, values).encode())
+    data = setting_without_patch(settings, manifest)
+    original_settings = settings.read_bytes()
+    launch_plans = steam_launch.restore_plans(manifest.get('steam_launch', []))
+    launch_changed = []
+    try:
+        steam_launch.apply(launch_plans, atomic, launch_changed)
+        atomic(settings, (json.dumps(data, ensure_ascii=False, indent=4) + '\n').encode())
+    except BaseException:
+        steam_launch.rollback(launch_changed, atomic)
+        atomic(settings, original_settings)
+        raise
     archived = state.with_name(BACKUP + '-restored-' + str(time.time_ns()))
     state.rename(archived)
-    return ('Fix rückgängig gemacht. Andere Spieleinstellungen bleiben erhalten.\n'
-            + ('Zwischenzeitlich geänderte DLLs erhalten: ' + ', '.join(preserved) + '\n' if preserved else '')
-            + f'Sicherung bleibt aufbewahrt: {archived}')
+    return 'Patch restored. Other game settings were preserved. Backup retained at: ' + str(archived)
 
 
-class UI:
-    def __init__(self):
-        self.tool = next((name for name in ('zenity', 'kdialog') if shutil.which(name)), None)
-        if not self.tool:
-            raise RuntimeError('Für Doppelklick bitte zenity oder kdialog über die Softwareverwaltung installieren. '
-                               'Alternativ im Terminal: python3 sins2_fix.py install')
+def resolve_prefix(value):
+    """Accept a prefix, compatdata folder, Steam library or the Sins2 game folder."""
+    if not str(value).strip():
+        raise RuntimeError('Choose your Steam library, Sins2 game folder, or Proton prefix first.')
+    path = Path(value).expanduser().resolve()
+    candidates = [path, path / 'pfx', path / APP / 'pfx',
+                  path / 'compatdata' / APP / 'pfx',
+                  path / 'steamapps/compatdata' / APP / 'pfx']
+    if path.parent.name == 'common' and path.parent.parent.name == 'steamapps':
+        candidates.append(path.parent.parent / 'compatdata' / APP / 'pfx')
+    found = sorted({p.resolve() for p in candidates if (p / 'user.reg').is_file()})
+    if len(found) != 1:
+        raise RuntimeError('No initialized Sins II Proton prefix found at this location. '
+                           'Select the Steam library or steamapps/compatdata/1575940/pfx. '
+                           'Launch Sins II through Steam once, then exit it.')
+    validate_prefix(found[0])
+    return found[0]
 
-    def choose(self, title, choices):
-        if self.tool == 'zenity':
-            args = ['zenity', '--list', '--title=Sins II – Linux-Multiplayer', '--text=' + title,
-                    '--column=Aktion', '--column=Beschreibung', '--hide-column=1', '--print-column=1',
-                    '--width=760', '--height=340']
-        else:
-            args = ['kdialog', '--title', 'Sins II – Linux-Multiplayer', '--menu', title]
-        for key, label in choices:
-            args.extend([key, label])
-        result = subprocess.run(args, capture_output=True, text=True)
-        if result.returncode:
-            raise KeyboardInterrupt
-        return result.stdout.strip()
 
-    def message(self, message, error=False):
-        if self.tool == 'zenity':
-            args = ['zenity', '--error' if error else '--info', '--no-markup',
-                    '--title=Sins II – Linux-Multiplayer', '--width=720', '--text=' + message]
-        else:
-            args = ['kdialog', '--error' if error else '--msgbox', message]
-        subprocess.run(args, check=False)
+def run_action(action, location, libs=None, settings=None, skip_launcher=True, notify=None):
+    prefix = resolve_prefix(location)
+    libs = list(libs if libs is not None else libraries())
+    if prefix.parent.parent.name == 'compatdata':
+        library = prefix.parent.parent.parent.parent
+        if library not in libs:
+            libs.append(library)
+    selected_settings = Path(settings).expanduser().resolve() if settings else settings_path(prefix)
+    selected_settings.relative_to(prefix)
+    if action == 'status':
+        return status(prefix, selected_settings) + '\n' + steam_launch.check(libs, prefix)
+    if action not in ('install', 'restore'):
+        raise ValueError('Unknown action: ' + action)
+    if os.geteuid() == 0:
+        raise RuntimeError('Run the patcher as your normal user, not as root or with sudo.')
+    idle(prefix)
+    with (prefix.parent / 'pfx.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('The Proton prefix is currently in use.') from None
+        if action == 'restore':
+            return restore(prefix)
+        manifest_path = prefix / BACKUP / 'manifest.json'
+        records = []
+        if manifest_path.is_file():
+            records = json.loads(manifest_path.read_text()).get('steam_launch', [])
+        plans = steam_launch.prepare(libs, prefix, skip_launcher=skip_launcher,
+                                     records=records, settings=selected_settings)
+        result = install(prefix, selected_settings, launch_plans=plans,
+                         skip_launcher=skip_launcher)
+        return result + '\n' + steam_launch.check(libs, prefix)
+
+
+def launch_time(prefix, command, settings=None):
+    """Repair the JSON override on every Steam start, then hand off to Proton."""
+    prefix = Path(prefix).expanduser().resolve()
+    validate_prefix(prefix)
+    if not command:
+        raise RuntimeError('Steam did not pass the game command to the launch hook.')
+    lock_path = prefix.parent / 'pfx.lock'
+    with lock_path.open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('The Proton prefix is already in use; close Sins II and retry.') from None
+        settings = Path(settings).expanduser().resolve() if settings else settings_path(prefix)
+        settings.relative_to(prefix)
+        try:
+            data = json.loads(settings.read_text(encoding='utf-8-sig'))
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f'Cannot read the Sins II settings file: {exc}') from exc
+        if not isinstance(data, dict):
+            raise RuntimeError('The Sins II settings file is not a JSON object.')
+        if data.get(KEY) != 'AMD64':
+            data[KEY] = 'AMD64'
+            atomic(settings, (json.dumps(data, ensure_ascii=False, indent=4) + '\n').encode())
+    child_env = os.environ.copy()
+    # AppImage sets this for itself; the Proton game must not mistake the patcher image for its own.
+    appdir = child_env.get('APPDIR')
+    child_env.pop('APPIMAGE', None)
+    child_env.pop('APPDIR', None)
+    if appdir:
+        appdir = str(Path(appdir).resolve())
+        for variable in ('LD_LIBRARY_PATH', 'LD_PRELOAD', 'QT_PLUGIN_PATH', 'QML2_IMPORT_PATH'):
+            value = child_env.get(variable)
+            if value:
+                kept = [item for item in value.split(':')
+                        if item and not (Path(item).exists() and Path(item).resolve().is_relative_to(appdir))]
+                if kept:
+                    child_env[variable] = ':'.join(kept)
+                else:
+                    child_env.pop(variable, None)
+    return subprocess.call(command, env=child_env)
+
+
+def steam_launch_entry(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if steam_launch.WRAPPER_MARKER not in argv:
+        return None
+    marker = argv.index(steam_launch.WRAPPER_MARKER)
+    try:
+        prefix_index = argv.index('--prefix', marker) + 1
+        boundary = argv.index('--', prefix_index)
+        prefix = argv[prefix_index]
+        settings = argv[argv.index('--settings', prefix_index, boundary) + 1] if '--settings' in argv[prefix_index:boundary] else None
+    except (ValueError, IndexError):
+        return 2
+    command = argv[boundary + 1:]
+    try:
+        return launch_time(prefix, command, settings) if settings else launch_time(prefix, command)
+    except Exception as exc:
+        message = 'Sins II could not start: ' + str(exc)
+        print(message, file=sys.stderr)
+        try:
+            from PySide6.QtWidgets import QApplication, QMessageBox
+            app = QApplication.instance() or QApplication([sys.argv[0]])
+            QMessageBox.critical(None, 'Sins II multiplayer patch', message)
+        except Exception:
+            pass
+        return 1
 
 
 def main():
+    hook_result = steam_launch_entry()
+    if hook_result is not None:
+        return hook_result
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', nargs='?', choices=['install', 'status', 'restore', 'prepare'], default='status')
-    parser.add_argument('--gui', action='store_true')
-    parser.add_argument('--prefix', type=Path, help='Pfad zu compatdata/1575940 oder dessen pfx')
-    parser.add_argument('--settings', type=Path)
-    parser.add_argument('--offline', type=Path, help='Ordner mit den geprüften VC++-2015-Paketen')
+    parser.add_argument('action', nargs='?', choices=['install', 'status', 'restore'])
+    parser.add_argument('--version', action='version', version=__version__)
+    parser.add_argument('--smoke-test', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--gui', action='store_true', help='Open the desktop patcher')
+    parser.add_argument('--prefix', type=Path, help='Steam library, game folder or Proton prefix')
+    parser.add_argument('--settings', type=Path, help='Optional settings.json override')
+    parser.add_argument('--no-skip-launcher', action='store_true', help='Do not add /nolauncher to Steam launch options')
     args = parser.parse_args()
-    ui = None
+    if args.smoke_test:
+        from sins2_gui import smoke_test
+        return smoke_test()
+    if args.gui or args.action is None:
+        from sins2_gui import launch
+        return launch(args.prefix)
     try:
-        if args.gui:
-            ui = UI()
-            args.action = ui.choose('Sins II: Multiplayer mit Windows\nVor Installation/Rücknahme Steam und Spiel beenden.',
-                                   [('install', 'Fix installieren'), ('status', 'Zustand prüfen'),
-                                    ('restore', 'Fix rückgängig machen')])
         libs = libraries()
-        if args.action == 'prepare':
-            for arch in HASHES:
-                result = payload(arch, libs, args.offline)
-                print(f'{arch}: {len(result)} DLLs extrahiert und PE-Architektur geprüft.')
-            return 0
-        if args.prefix:
-            prefix = args.prefix.expanduser().resolve()
-            if prefix.name != 'pfx' and (prefix / 'pfx').is_dir():
-                prefix /= 'pfx'
-        else:
-            prefixes = discover(libs)
-            if not prefixes:
-                raise RuntimeError('Sins II nicht gefunden. Steam-Spiel installieren, einmal starten und beenden. '
-                                   'Für Sonderpfade: --prefix /PFAD/compatdata/1575940/pfx')
-            if len(prefixes) > 1:
-                if not ui:
-                    raise RuntimeError('Mehrere Installationen gefunden. Bitte --prefix wählen:\n' + '\n'.join(map(str, prefixes)))
-                prefix = Path(ui.choose('Welche Installation soll bearbeitet werden?', [(str(p), str(p)) for p in prefixes]))
-            else:
-                prefix = prefixes[0]
-        validate_prefix(prefix)
-        settings = args.settings.expanduser().resolve() if args.settings else settings_path(prefix)
-        settings.relative_to(prefix)  # Explicit settings must belong to this prefix.
-        if args.action == 'status':
-            message = status(prefix, settings)
-        else:
-            if os.geteuid() == 0:
-                raise RuntimeError('Bitte als normaler Benutzer ausführen, nicht mit sudo.')
-            idle(prefix)
-            # Cooperate with Proton's own prefix lock and concurrent fix instances.
-            with (prefix.parent / 'pfx.lock').open('a') as lock:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    raise RuntimeError('Proton-Prefix wird gerade verwendet.') from None
-                message = install(prefix, settings, libs, args.offline) if args.action == 'install' else restore(prefix)
-        print(message, flush=True)
-        if ui:
-            ui.message(message)
+        prefixes = discover(libs)
+        if args.prefix is None and len(prefixes) != 1:
+            raise RuntimeError('No unique installation found. Use --prefix or select a folder in the app.')
+        print(run_action(args.action, args.prefix or prefixes[0], libs, args.settings,
+                         skip_launcher=not args.no_skip_launcher))
         return 0
-    except KeyboardInterrupt:
-        return 130
     except Exception as exc:
-        message = 'Fix nicht abgeschlossen:\n' + str(exc)
-        print(message, file=sys.stderr, flush=True)
-        if ui:
-            ui.message(message, error=True)
-        elif args.gui and shutil.which('xmessage'):
-            subprocess.run(['xmessage', '-center', message], check=False)
+        print('Operation failed: ' + str(exc), file=sys.stderr)
         return 1
 
 

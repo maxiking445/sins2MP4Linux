@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.build-venv/
+.venv/
+build/
+dist/
+*.AppImage
+*.deb
+Sins2-*.tar.gz
+Sins2-MP-Fix.pyz
+Sins2-MP-Fix.desktop

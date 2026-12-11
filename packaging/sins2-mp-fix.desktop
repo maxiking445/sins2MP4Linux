@@ -1,0 +1,11 @@
+#!/usr/bin/env xdg-open
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Sins II Multiplayer Patcher
+Comment=Patch Sins II for Steam/Proton multiplayer with Windows
+Exec=sins2-mp-fix
+Icon=sins2-mp-fix
+Terminal=false
+Categories=Game;
+StartupNotify=true

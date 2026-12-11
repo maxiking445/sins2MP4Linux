@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests and frozen GUI smoke test
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: packaging/requirements-build.txt
+
+      - name: Install packaging and Qt system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes desktop-file-utils \
+            libegl1 libgl1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 libxkbcommon-x11-0
+
+      - name: Install pinned build dependencies
+        run: python -m pip install -r packaging/requirements-build.txt
+
+      - name: Run tests and source GUI smoke test
+        run: |
+          python -m unittest discover -s tests -v
+          timeout --kill-after=5s 30s python sins2_fix.py --smoke-test
+
+      - name: Build and verify the frozen application
+        run: PYINSTALLER_PYTHON="$(command -v python)" ./packaging/build-appimage.sh --onedir-only
+
+      - name: Build and verify Debian package
+        run: ./packaging/build-deb.sh
+
+      - name: Upload packaging diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-packaging-diagnostics
+          path: |
+            build/smoke.*/
+            build/pyinstaller/**/warn-*.txt
+          if-no-files-found: ignore
