@@ -1,7 +1,10 @@
+# Python bytecode and local environments
 __pycache__/
 *.py[cod]
 .build-venv/
 .venv/
+
+# Generated packages and build directories
 build/
 dist/
 *.AppImage
@@ -9,3 +12,10 @@ dist/
 Sins2-*.tar.gz
 Sins2-MP-Fix.pyz
 Sins2-MP-Fix.desktop
+
+# Local editor and desktop files
+*.kate-swp
+*.swp
+*.swo
+*~
+.DS_Store

@@ -19,7 +19,7 @@ exec /opt/sins2-mp-fix/sins2-mp-fix "$@"
 RUN
 chmod 755 "$package_root/usr/bin/sins2-mp-fix"
 install -m644 packaging/sins2-mp-fix.desktop "$package_root/usr/share/applications/"
-install -m644 assets/sins2-mp-fix.png "$package_root/usr/share/icons/hicolor/256x256/apps/"
+install -m644 assets/sins2-mp-fix-transparent.png "$package_root/usr/share/icons/hicolor/256x256/apps/sins2-mp-fix.png"
 install -m644 README.md LICENSE packaging/THIRD-PARTY.md "$package_root/usr/share/doc/sins2-mp-fix/"
 cat > "$package_root/DEBIAN/control" <<CONTROL
 Package: sins2-mp-fix

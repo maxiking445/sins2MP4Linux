@@ -35,7 +35,7 @@ class PatcherWindow(QMainWindow):
     def __init__(self, initial_path=None, auto_detect=True):
         super().__init__()
         self.setWindowTitle(f'Sins II • Linux Multiplayer Patcher v{__version__}')
-        self.setWindowIcon(QIcon(str(Path(__file__).resolve().parent / 'assets/sins2-mp-fix.png')))
+        self.setWindowIcon(QIcon(str(Path(__file__).resolve().parent / 'assets/sins2-mp-fix-transparent.png')))
         self.resize(900, 720)
         self.setMinimumSize(680, 540)
         self.thread = None
@@ -370,7 +370,7 @@ def launch(initial_path=None):
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName('Sins II Multiplayer Patcher')
     app.setApplicationVersion(__version__)
-    app.setWindowIcon(QIcon(str(Path(__file__).resolve().parent / 'assets/sins2-mp-fix.png')))
+    app.setWindowIcon(QIcon(str(Path(__file__).resolve().parent / 'assets/sins2-mp-fix-transparent.png')))
     window = PatcherWindow(initial_path)
     window.show()
     return app.exec()

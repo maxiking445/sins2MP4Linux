@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/sins2-mp-fix.png" alt="Sins II Multiplayer Patcher logo" width="192">
+  <img src="assets/sins2-mp-fix-transparent.png" alt="Sins II Multiplayer Patcher logo" width="192">
 </p>
 
 <h1 align="center">Sins II Multiplayer Patcher for Linux</h1>

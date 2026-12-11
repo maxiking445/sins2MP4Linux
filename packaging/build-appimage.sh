@@ -25,7 +25,7 @@ version="$("$PYINSTALLER_PYTHON" -c 'from app_version import __version__; print(
     --paths "$project_dir" --specpath "$project_dir/build/packaging" \
     --distpath "$project_dir/dist" --workpath "$project_dir/build/pyinstaller" \
     --exclude-module tkinter --exclude-module PyQt5 --exclude-module PyQt6 \
-    --add-data "$project_dir/assets/sins2-mp-fix.png:assets" \
+    --add-data "$project_dir/assets/sins2-mp-fix-transparent.png:assets" \
     --add-data "$project_dir/LICENSE:licenses" \
     --add-data "$project_dir/packaging/THIRD-PARTY.md:licenses" \
     "$project_dir/packaging/entrypoint.py"
@@ -35,8 +35,8 @@ if [[ -e "$appdir" ]]; then rm -rf -- "$appdir"; fi
 mkdir -p "$appdir/usr/lib/sins2-mp-fix"
 cp -a dist/sins2-mp-fix/. "$appdir/usr/lib/sins2-mp-fix/"
 cp packaging/sins2-mp-fix.desktop "$appdir/"
-install -m644 assets/sins2-mp-fix.png "$appdir/sins2-mp-fix.png"
-install -m644 assets/sins2-mp-fix.png "$appdir/.DirIcon"
+install -m644 assets/sins2-mp-fix-transparent.png "$appdir/sins2-mp-fix.png"
+install -m644 assets/sins2-mp-fix-transparent.png "$appdir/.DirIcon"
 cat > "$appdir/AppRun" <<'RUN'
 #!/bin/sh
 app_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
