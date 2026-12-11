@@ -1,0 +1,114 @@
+ch spiele über Steam über Proton GE 9-11 (habe auch Proton Expiramental von Steam ausprobiert). Ich kann dem Spiel meines Freundes, der unter Windows spielt, nicht beitreten. Ansonsten scheint das Spiel im Einzelspielermodus einwandfrei zu funktionieren.
+
+Ich frage mich wirklich, ob ich die Prozessorarchitektur irgendwie einfach als AMD64 ohne „-WINE“ lesen kann, um zu sehen, ob dieser Fehler dadurch irgendwie umgangen werden kann.
+
+Bearbeiten: Ich habe einen Fehler über Valves Proton gemeldet:
+
+https://github.com/ValveSoftware/Proton/issues/7992
+
+
+Upvoten
+5
+
+Downvoten
+
+Antworten
+
+Auszeichnen
+
+Teilen
+
+Avatar von u/Leseratte10
+Leseratte10
+•
+vor 2 Jahren
+Laut dem im Problem verlinkten Forumsbeitrag können Sie den Fehler mit "game_client.debug.override_processor_architecture": "AMD64" beheben, aber Sie könnten auf Desynchronisationen stoßen.
+
+
+Upvoten
+4
+
+Downvoten
+
+Antworten
+
+Auszeichnen
+
+Teilen
+
+Avatar von u/curse4444
+curse4444
+OP
+•
+vor 2 Jahren
+Eine sehr freundliche und intelligente Person hat ein Skript geschrieben, das einige Wine-DLLs durch Windows-DLLs ersetzt, wodurch die Desynchronisierung behoben wird.
+
+Siehe: https://steamcommunity.com/app/1575940/discussions/1/7026264603287932608/#c7026264603290039319
+
+Oder direktes Zitat:
+
+1. Das Problem mit der Nichtübereinstimmung des Simulations-Frameworks.
+
+Es gibt zwei Möglichkeiten: Erstens bearbeiten Sie die Datei settings.json in Ihrem Verzeichnis steamapps compatdata (im Wine-Verzeichnis für das Spiel und dann C:\users\<user_name>\AppData\Local\sins2\), um die Prozessorarchitektur des Servers (derjenige, der das Spiel/die Lobby erstellt) anzupassen, indem Sie "game_client.debug.override_processor_architecture": "AMD64" hinzufügen.
+
+Die zweite Möglichkeit besteht darin, die Wine-Version mit einer anderen benutzerdefinierten Proton-Version namens GE-Proton zu verbergen (https://github.com/GloriousEggroll/proton-ge-custom/releases). Sobald sie installiert und ausgewählt ist [Siehe dieses Wiki, um zu erfahren, wie man dieses GE-Proton installiert (https://github.com/GloriousEggroll/proton-ge-custom/wiki)] starten Sie in einem Terminal (Konsole) `protontricks 1575940 winecfg` und wählen Sie dann auf der Registerkarte "Staging" "Wine-Version vor Anwendungen verbergen" und übernehmen/OK.
+
+2. Desynchronisierungsprobleme
+
+Während das Simulations-Framework übereinstimmt, habe ich in einem sehr frühen Spiel ein Desynchronisierungsproblem festgestellt, das jedes Spiel unterbricht.
+
+Gestern habe ich eine mögliche Problemumgehung getestet, die bei mir funktioniert hat und hier erklärt wird:
+https://steamcommunity.com/app/1575940/discussions/5/7026264603287379799/#c7026264603289091243
+Dies sollte noch weiter getestet werden, aber es gibt Hoffnung :)
+
+Abgesehen davon läuft es unter Linux mit wirklich stabilen FPS sehr gut. Dieses Spiel ist ein Meisterwerk. Hoffentlich wird es in naher Zukunft unter Linux einfacher laufen als sein Vorgänger Rebellion.
+Hier ist auch der Link zur Pastebin mit der in Schritt 2 beschriebenen Problemumgehung https://pastebin.com/k1P9NKKx
+
+Ich werde das heute Abend mit meinen Freunden testen, aber es hat vielleicht 5 - 10 Minuten meiner Zeit in Anspruch genommen, diesen Fix anzuwenden, also ist es keine große Sache.
+
+
+Upvoten
+5
+
+Downvoten
+
+Antworten
+
+Auszeichnen
+
+Teilen
+
+JayBeAl
+•
+vor 2 Jahren
+Vielen Dank für die Bereitstellung dieser Informationen! Dank dir konnte ich mit meinem Freund, er hat mir Linux gezeigt, einen vollständigen Mehrspielermodus spielen, ohne Probleme oder Desync.
+
+
+Upvoten
+2
+
+Downvoten
+
+Antworten
+
+Auszeichnen
+
+Teilen
+
+dragon2611
+•
+vor 2 Jahren
+Scheint auch hier gut zu funktionieren.
+
+
+Upvoten
+1
+
+Downvoten
+
+Antworten
+
+Auszeichnen
+
+Teilen
+
